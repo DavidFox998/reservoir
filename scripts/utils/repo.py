@@ -227,22 +227,110 @@ def query_repos(ids: Iterable[str]) -> dict[str, Repo]:
       repos[id] = repo
   return repos
 
+LAKE_MANIFEST_QUERY = 'filename:lake-manifest.json path:/'
+# GitHub's Search API returns at most 1,000 results for any single query,
+# regardless of `total_count`. Code search additionally has its own
+# per-minute rate limit; `github_request` already waits out short resets.
+CODE_SEARCH_MAX_RESULTS = 1000
+CODE_SEARCH_PAGE_SIZE = 100
+# Seed partitions for the manifest file-size (in bytes) search qualifier.
+# Buckets that still report more than the per-query cap are bisected
+# adaptively (see `query_lake_repos`), so these bounds only need to cover
+# the plausible size range, not predict the distribution within it.
+# The final bucket is open-ended (`size:>=393216`).
+LAKE_MANIFEST_SIZE_BUCKETS: list[tuple[int, int | None]] = [
+  (0, 511), (512, 1023), (1024, 2047), (2048, 4095), (4096, 8191),
+  (8192, 16383), (16384, 32767), (32768, 131071), (131072, 393215),
+  (393216, None),
+]
+
+def _code_search_page(query: str, page: int) -> dict[str, Any]:
+  return query_github_api("search/code",
+    {"q": query, "page": page, "per_page": CODE_SEARCH_PAGE_SIZE})
+
+def _collect_code_search(query: str, first_page: dict[str, Any],
+    want: int) -> list[dict[str, Any]]:
+  """Collect up to `want` items for `query`, reusing its first page.
+
+  `want` must not exceed the per-query cap; callers partition first.
+  """
+  items = list(first_page['items'][:want])
+  page = 2
+  while len(items) < want:
+    res = _code_search_page(query, page)
+    if res.get('incomplete_results'):
+      logging.warning(f"GitHub code search returned incomplete results for '{query}'")
+    if not res['items']:
+      break
+    items.extend(res['items'][:want - len(items)])
+    page += 1
+  return items
+
 def query_lake_repos(limit: int) -> list[str]:
-  # NOTE: For some reason, the GitHub rate limit is currently (07-08-24) off by one.
-  rate_limit = query_github_api("rate_limit")['resources']['code_search']
-  if limit < 0:
-    # NOTE: GitHub limits code searches to 10 requests/min, which is 1000 results.
-    # Thus, the strategy used here will need to change when we hit that limit.
-    limit = (rate_limit['limit']-1)*100
-  gh_limit = (rate_limit['remaining']-1)*100
-  if limit > gh_limit:
-    reset = fmt_timestamp(int(rate_limit['reset']))
-    logging.warning(f"Due to API rate limit, restricted results to a max of {gh_limit} instead of {limit}; resets {reset}")
-    limit = gh_limit
-  logging.debug(f"Querying at most {limit} repositories")
-  query='filename:lake-manifest.json path:/'
-  items = query_github_results(limit, "search/code", {"q": query})
-  return [item['repository']['node_id'] for item in items]
+  """Return node IDs of repositories with a root `lake-manifest.json`.
+
+  A negative `limit` means no limit. Because a single GitHub code search
+  returns at most 1,000 results (issue #109), an unbounded (or >1,000)
+  query is partitioned by manifest file size: each size bucket whose
+  `total_count` exceeds the cap is bisected until every leaf bucket is
+  under the cap, then the leaves are unioned and deduplicated. A bucket
+  narrowed to a single byte size that still exceeds the cap cannot be
+  partitioned further by size; its first 1,000 results are taken and the
+  truncation is logged rather than silently dropped.
+  """
+  if limit == 0:
+    return []
+  if 0 < limit <= CODE_SEARCH_MAX_RESULTS:
+    # A bounded request that fits in one query needs no partitioning.
+    first = _code_search_page(LAKE_MANIFEST_QUERY, 1)
+    want = min(limit, first['total_count'])
+    items = _collect_code_search(LAKE_MANIFEST_QUERY, first, want)
+    return [item['repository']['node_id'] for item in items]
+  seen = set[str]()
+  repo_ids = list[str]()
+  # Stack of (low, high) inclusive size bounds; `high=None` is open-ended.
+  stack = list(reversed(LAKE_MANIFEST_SIZE_BUCKETS))
+  truncated = 0
+  while stack and (limit < 0 or len(repo_ids) < limit):
+    lo, hi = stack.pop()
+    size = f"size:>={lo}" if hi is None else f"size:{lo}..{hi}"
+    query = f"{LAKE_MANIFEST_QUERY} {size}"
+    first = _code_search_page(query, 1)
+    total = first['total_count']
+    if total == 0:
+      continue
+    splittable = hi is None or lo < hi
+    if (total > CODE_SEARCH_MAX_RESULTS or first.get('incomplete_results')) and splittable:
+      if hi is None:
+        # Split the open-ended tail at twice its lower bound.
+        mid = lo * 2
+        stack.append((mid, None))
+        stack.append((lo, mid - 1))
+      else:
+        mid = (lo + hi) // 2
+        stack.append((mid + 1, hi))
+        stack.append((lo, mid))
+      continue
+    if first.get('incomplete_results'):
+      logging.warning(f"GitHub code search returned incomplete results for '{query}'")
+    if total > CODE_SEARCH_MAX_RESULTS:
+      truncated += total - CODE_SEARCH_MAX_RESULTS
+      logging.warning(
+        f"Discovery partition '{size}' has {total} results at a single "
+        f"file size; taking the first {CODE_SEARCH_MAX_RESULTS} and "
+        f"dropping {total - CODE_SEARCH_MAX_RESULTS} (cannot partition further)")
+    want = min(total, CODE_SEARCH_MAX_RESULTS)
+    if limit >= 0:
+      want = min(want, limit - len(repo_ids))
+    for item in _collect_code_search(query, first, want):
+      node_id = item['repository']['node_id']
+      if node_id not in seen:
+        seen.add(node_id)
+        repo_ids.append(node_id)
+  logging.debug(
+    f"Partitioned discovery found {len(repo_ids)} repositories"
+    + (f" ({truncated} truncated at single-size partitions)" if truncated else ""))
+  return repo_ids
 
 class License(TypedDict):
   reference: str
